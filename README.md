@@ -23,46 +23,44 @@ This starter slice includes:
 
 ## Run locally
 
-Requires PostgreSQL 15 or later. PostGIS is optional for this milestone and is enabled when available.
+The simplest reproducible setup on Windows is Docker Desktop plus Python 3.13 or later. Docker Compose starts a local PostgreSQL 16 database and initializes it with all five SQL files in `db/`; the database contains synthetic seed data only.
 
-```sql
-CREATE DATABASE kra_anomaly;
-```
-
-Run the files in order with `psql`:
+From a fresh clone, run these commands in PowerShell:
 
 ```powershell
-psql -U postgres -h localhost -d kra_anomaly -f db/001_schema.sql
-psql -U postgres -h localhost -d kra_anomaly -f db/002_reconciliation.sql
-psql -U postgres -h localhost -d kra_anomaly -f db/003_seed.sql
+docker compose up -d postgres
+docker compose exec postgres pg_isready -U kra_app -d kra_anomaly
+
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+
+$env:ADMIN_SESSION_SECRET = (& .\.venv\Scripts\python.exe -c "import secrets; print(secrets.token_urlsafe(48))")
+$env:ADMIN_SETUP_TOKEN = (& .\.venv\Scripts\python.exe -c "import secrets; print(secrets.token_urlsafe(48))")
+Write-Host "First-administrator setup token: $env:ADMIN_SETUP_TOKEN"
+powershell -ExecutionPolicy Bypass -File .\scripts\start_api.ps1
 ```
 
-Then inspect the findings:
+Keep this PowerShell window open while the API runs. In a browser, open `http://127.0.0.1:8001` and use the displayed token to complete the one-time first-administrator setup. Keep the token private. These locally generated secrets are not saved to the repository; generate new ones on each device.
 
-```sql
-SELECT * FROM audit.reconciliation_findings;
-SELECT * FROM audit.duplicate_invoice_numbers;
-SELECT * FROM audit.invoice_timing_gaps;
+Run the test suite after the database is ready:
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest -vv -ra --tb=short
 ```
+
+To stop the API, press Ctrl+C in its window. To stop PostgreSQL without removing its local data volume:
+
+```powershell
+docker compose down
+```
+
+The Docker volume and any local administrator account stay on that device and are not included in Git. A new device gets its own synthetic database from the migrations and seed data. Never put real taxpayer data, passwords, or generated secrets in the repository.
 
 ## API layer
 
 The project also includes a minimal FastAPI service exposing the anomaly results.
 
-1. Create the local environment and install dependencies:
-
-```powershell
-python -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
-```
-
-2. Start the API:
-
-```powershell
-powershell -ExecutionPolicy Bypass -File .\scripts\start_api.ps1
-```
-
-3. Query the service:
+Start the API as shown above, then query it:
 
 ```powershell
 Invoke-WebRequest http://127.0.0.1:8001/health
