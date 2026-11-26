@@ -10,7 +10,7 @@ The repository includes a GitHub Actions workflow that creates or updates a prog
 
 The tracked project brief is [docs/K-TIRAE-project-brief.docx](docs/K-TIRAE-project-brief.docx). Its implementation notes and change procedure are in [docs/README.md](docs/README.md).
 
-The brief-aligned database extensions are applied by [db/004_brief_compliance.sql](db/004_brief_compliance.sql), [db/005_admin_audit.sql](db/005_admin_audit.sql), and [db/006_executive_accounts.sql](db/006_executive_accounts.sql). They add tax returns, compliance findings, administrator and executive accounts, and append-only change history. The dashboard and its data endpoints require sign-in: administrators can edit and audit, while executives have read-only access. Taxpayer self-service accounts are not implemented; dashboard records are synthetic only.
+The brief-aligned database extensions are applied by [db/004_brief_compliance.sql](db/004_brief_compliance.sql), [db/005_admin_audit.sql](db/005_admin_audit.sql), and [db/006_executive_accounts.sql](db/006_executive_accounts.sql). They add tax returns, compliance findings, administrator and executive accounts, and append-only change history. Dashboard access requires sign-in. Administrators can search and inspect taxpayer/invoice-level records, edit invoices and case reviews, and view the audit log. Executives receive an aggregate-only portfolio overview; detailed record APIs are administrator-only. Taxpayer self-service accounts are not implemented; dashboard records are synthetic only.
 
 ## Scope
 

@@ -520,7 +520,8 @@ def dashboard_page(request: Request) -> str:
             --kra-muted: #58728a;
           }
           body { font-family: Arial, sans-serif; margin: 0; background: linear-gradient(180deg, var(--kra-bg) 0%, #f7fafc 100%); color: var(--kra-text); }
-          .page-shell { max-width: 1500px; margin: 0 auto; padding: 28px 22px 40px; }
+          .page-shell { max-width: 1500px; margin: 0 auto; padding: 28px 22px 40px; visibility: hidden; }
+          .page-shell.ready { visibility: visible; }
           .header-panel { background: linear-gradient(135deg, var(--kra-blue-dark) 0%, var(--kra-blue) 55%, var(--kra-gold) 160%); color: white; border-radius: 18px; padding: 28px 30px; margin-bottom: 22px; box-shadow: 0 16px 28px rgba(15, 76, 129, 0.22); }
           .admin-bar { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; padding: 12px 0; margin: -12px 0 16px; border-bottom: 1px solid #d7e3ed; }
           .admin-state { color: var(--kra-muted); font-size: 13px; }
@@ -592,6 +593,13 @@ def dashboard_page(request: Request) -> str:
           .executive-panel { display: none; background: linear-gradient(180deg, #fefdf7 0%, #fffaf0 100%); border: 1px solid #f2d57d; border-radius: 18px; padding: 20px; margin: 0 0 20px; box-shadow: 0 8px 20px rgba(245, 183, 0, 0.08); }
           .executive-mode .executive-panel { display: block; }
           .executive-mode .grid { display: none; }
+          .executive-access #priority-panel,
+          .executive-access #detail-panel,
+          .executive-access .search-panel,
+          .executive-access .toolbar,
+          .executive-access .grid { display: none; }
+          .executive-access #executive-panel { display: block; }
+          .executive-access #summary { display: none; }
           .exec-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; }
           .exec-item { background: #fff; border: 1px solid #f2d57d; border-radius: 12px; padding: 12px 14px; }
           .exec-item strong { display: block; color: var(--kra-blue-dark); margin-bottom: 6px; }
@@ -634,8 +642,8 @@ def dashboard_page(request: Request) -> str:
       <body>
         <div class="page-shell">
           <div class="header-panel">
-            <h1>KRA Tax Anomaly Dashboard</h1>
-            <div class="subtitle">Operational review of reconciliation, risk results, duplicate invoices, and case decisions.</div>
+            <h1 id="dashboard-title">KRA Tax Anomaly Dashboard</h1>
+            <div class="subtitle" id="dashboard-subtitle">Operational review of reconciliation, risk results, duplicate invoices, and case decisions.</div>
           </div>
 
           <div class="admin-bar">
@@ -743,8 +751,11 @@ def dashboard_page(request: Request) -> str:
 
           <div id="executive-panel" class="executive-panel">
             <div class="priority-header">
-              <div class="priority-title">Executive summary</div>
-              <div class="muted">Board-ready risk overview</div>
+              <div>
+                <div class="priority-title">Executive overview</div>
+                <div class="muted">Portfolio-level indicators; taxpayer and invoice details are restricted.</div>
+              </div>
+              <button class="review-btn" id="executive-print" type="button">Print overview</button>
             </div>
             <div id="executive-summary-grid" class="exec-grid"></div>
           </div>
@@ -857,7 +868,9 @@ def dashboard_page(request: Request) -> str:
                 document.getElementById('add-executive').addEventListener('click', () => openAccountCreateDialog('executive'));
               }
               document.getElementById('admin-logout').addEventListener('click', signOutAdmin);
+              document.querySelector('.page-shell').classList.add('ready');
             }
+            return session.user;
           }
 
           function openAccountCreateDialog(role) {
@@ -1091,21 +1104,22 @@ def dashboard_page(request: Request) -> str:
             }).join('');
           }
 
-          function renderExecutiveSummary(rows) {
+          function renderExecutiveSummary(summary) {
             const container = document.getElementById('executive-summary-grid');
-            const anomalies = rows.filter((row) => row.finding_type !== 'matched').slice().sort((a, b) => computeRiskScore(b) - computeRiskScore(a)).slice(0, 4);
-
-            const summary = [
-              ['Highest-risk taxpayer', anomalies[0]?.taxpayer_id || 'N/A'],
-              ['Most urgent issue', anomalies[0]?.finding_type || 'No anomalies'],
-              ['Anomaly count', rows.filter((row) => row.finding_type !== 'matched').length],
-              ['Watchlist size', anomalies.length]
+            const metrics = [
+              ['Taxpayers monitored', summary.total_taxpayers],
+              ['Flagged taxpayers', summary.flagged_taxpayers],
+              ['Open anomalies', summary.anomaly_findings],
+              ['Reconciled findings', summary.matched_findings],
+              ['Aggregate sales variance', formatMoney(summary.total_sales_variance)],
+              ['Duplicate invoice groups', summary.total_duplicates],
+              ['Invoice timing gaps', summary.total_timing_gaps]
             ];
 
-            container.innerHTML = summary.map(([label, value]) => `
+            container.innerHTML = metrics.map(([label, value]) => `
               <div class="exec-item">
-                <strong>${label}</strong>
-                <div>${value}</div>
+                <strong>${escapeHTML(label)}</strong>
+                <div>${escapeHTML(value)}</div>
               </div>
             `).join('');
           }
@@ -1151,7 +1165,10 @@ def dashboard_page(request: Request) -> str:
 
           async function loadSummary() {
             const res = await fetch('/summary');
+            if (!res.ok) throw new Error('Dashboard summary could not be loaded');
             const summary = await res.json();
+            renderExecutiveSummary(summary);
+            if (!signedInAdmin) return;
             const el = document.getElementById('summary');
             el.innerHTML = `
               <div class="metric">
@@ -1444,7 +1461,6 @@ def dashboard_page(request: Request) -> str:
                   .then((rows) => {
                     const enriched = rows.map((row) => ({ ...row, risk_score: computeRiskScore(row) }));
                     renderPriorityList(enriched);
-                    renderExecutiveSummary(enriched);
                     renderFindingsTable(enriched, sortState.findings.key, sortState.findings.direction, filter);
                   })
                   .catch(() => {
@@ -1454,24 +1470,37 @@ def dashboard_page(request: Request) -> str:
             });
           }
 
-          loadSummary();
-          bindFilterButtons();
-          bindTaxpayerSearch();
-
           const pageShell = document.querySelector('.page-shell');
           document.getElementById('print-report').addEventListener('click', () => window.print());
+          document.getElementById('executive-print').addEventListener('click', () => window.print());
           document.getElementById('executive-toggle').addEventListener('click', () => {
             const isExecutive = pageShell.classList.toggle('executive-mode');
             document.getElementById('executive-toggle').textContent = isExecutive ? 'Detailed view' : 'Executive view';
           });
 
-          refreshAdminSession().then(async () => {
-            await Promise.all([loadRiskResults(), loadInvoices()]);
+          refreshAdminSession().then(async (user) => {
+            if (!user) {
+              window.location.replace('/login');
+              return;
+            }
+            if (user.role === 'executive') {
+              pageShell.classList.add('executive-access', 'executive-mode');
+              document.getElementById('dashboard-title').textContent = 'Executive Overview';
+              document.getElementById('dashboard-subtitle').textContent =
+                'Portfolio-level tax compliance and reconciliation indicators. Detailed taxpayer records are not available in this role.';
+            } else {
+              bindFilterButtons();
+              bindTaxpayerSearch();
+            }
+            pageShell.classList.add('ready');
+            await loadSummary();
+            if (user.role === 'administrator') {
+              await Promise.all([loadRiskResults(), loadInvoices()]);
+              loadFindings(true);
+              renderGenericTable('duplicates', '/duplicate-invoices', formatDuplicate, 3);
+              renderGenericTable('gaps', '/timing-gaps', formatGap, 5);
+            }
           });
-          loadFindings(true);
-
-          renderGenericTable('duplicates', '/duplicate-invoices', formatDuplicate, 3);
-          renderGenericTable('gaps', '/timing-gaps', formatGap, 5);
         </script>
       </body>
     </html>
@@ -1528,7 +1557,7 @@ def health() -> dict[str, Any]:
 
 
 @app.get("/findings")
-def get_findings(user: dict[str, Any] = Depends(current_user)) -> list[dict[str, Any]]:
+def get_findings(user: dict[str, Any] = Depends(current_admin)) -> list[dict[str, Any]]:
     query = "SELECT * FROM audit.reconciliation_findings ORDER BY taxpayer_id, event_date"
     with get_connection() as conn:
         with conn.cursor() as cur:
@@ -1537,7 +1566,7 @@ def get_findings(user: dict[str, Any] = Depends(current_user)) -> list[dict[str,
 
 
 @app.get("/taxpayers/search")
-def search_taxpayers(q: str = "", user: dict[str, Any] = Depends(current_user)) -> list[dict[str, Any]]:
+def search_taxpayers(q: str = "", user: dict[str, Any] = Depends(current_admin)) -> list[dict[str, Any]]:
     query = """
         SELECT
             t.taxpayer_id,
@@ -1576,7 +1605,7 @@ def search_taxpayers(q: str = "", user: dict[str, Any] = Depends(current_user)) 
 
 
 @app.get("/duplicate-invoices")
-def get_duplicate_invoices(user: dict[str, Any] = Depends(current_user)) -> list[dict[str, Any]]:
+def get_duplicate_invoices(user: dict[str, Any] = Depends(current_admin)) -> list[dict[str, Any]]:
     query = "SELECT * FROM audit.duplicate_invoice_numbers ORDER BY invoice_number"
     with get_connection() as conn:
         with conn.cursor() as cur:
@@ -1585,7 +1614,7 @@ def get_duplicate_invoices(user: dict[str, Any] = Depends(current_user)) -> list
 
 
 @app.get("/timing-gaps")
-def get_timing_gaps(user: dict[str, Any] = Depends(current_user)) -> list[dict[str, Any]]:
+def get_timing_gaps(user: dict[str, Any] = Depends(current_admin)) -> list[dict[str, Any]]:
     query = "SELECT * FROM audit.invoice_timing_gaps ORDER BY buyer_taxpayer_id, invoice_date"
     with get_connection() as conn:
         with conn.cursor() as cur:
@@ -1593,7 +1622,7 @@ def get_timing_gaps(user: dict[str, Any] = Depends(current_user)) -> list[dict[s
             return cur.fetchall()
 
 @app.get("/sales-mismatches")
-def get_sales_mismatches(user: dict[str, Any] = Depends(current_user)) -> list[dict[str, Any]]:
+def get_sales_mismatches(user: dict[str, Any] = Depends(current_admin)) -> list[dict[str, Any]]:
     query = "SELECT * FROM audit.sales_mismatches ORDER BY taxpayer_id, tax_period"
     with get_connection() as conn:
         with conn.cursor() as cur:
@@ -1602,7 +1631,7 @@ def get_sales_mismatches(user: dict[str, Any] = Depends(current_user)) -> list[d
 
 
 @app.get("/risk-results")
-def get_risk_results(user: dict[str, Any] = Depends(current_user)) -> list[dict[str, Any]]:
+def get_risk_results(user: dict[str, Any] = Depends(current_admin)) -> list[dict[str, Any]]:
     query = "SELECT * FROM audit.risk_results ORDER BY risk_score DESC, taxpayer_id"
     with get_connection() as conn:
         with conn.cursor() as cur:
@@ -1611,7 +1640,7 @@ def get_risk_results(user: dict[str, Any] = Depends(current_user)) -> list[dict[
 
 
 @app.get("/invoices")
-def get_invoices(user: dict[str, Any] = Depends(current_user)) -> list[dict[str, Any]]:
+def get_invoices(user: dict[str, Any] = Depends(current_admin)) -> list[dict[str, Any]]:
     query = """SELECT invoice_id, invoice_number, seller_taxpayer_id, buyer_taxpayer_id,
                       invoice_date, taxable_amount, output_vat, item_description
                FROM source.etims_invoice ORDER BY invoice_date DESC, invoice_id DESC LIMIT 500"""

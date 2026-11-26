@@ -96,6 +96,8 @@ def test_authenticated_dashboard_renders_case_review_dialog_without_prompt(monke
     assert 'name="reviewer_comments"' in response.text
     assert 'id="account-create-form"' in response.text
     assert "openAccountCreateDialog('executive')" in response.text
+    assert "executive-access" in response.text
+    assert 'id="executive-print"' in response.text
     assert 'window.prompt(' not in response.text
     assert "window.prompt('Reviewer comments'" not in response.text
 
@@ -132,12 +134,57 @@ def test_executive_cannot_use_administrator_routes():
         )
         history = client.get("/admin/audit-log")
         update = client.patch("/invoices/42", json={"taxable_amount": 150.00})
+        detail_reads = [
+            client.get(route)
+            for route in (
+                "/findings",
+                "/taxpayers/search",
+                "/duplicate-invoices",
+                "/timing-gaps",
+                "/sales-mismatches",
+                "/risk-results",
+                "/invoices",
+            )
+        ]
     finally:
         main.app.dependency_overrides.pop(main.current_user, None)
 
     assert create_admin.status_code == 403
     assert history.status_code == 403
     assert update.status_code == 403
+    assert all(response.status_code == 403 for response in detail_reads)
+
+
+def test_executive_can_read_aggregate_summary_without_detail_records(monkeypatch):
+    cursor = MagicMock()
+    cursor.fetchone.side_effect = [
+        {"total_findings": 15},
+        {"anomaly_findings": 4},
+        {"matched_findings": 11},
+        {"total_duplicates": 2},
+        {"total_timing_gaps": 3},
+        {"total_taxpayers": 8},
+        {"flagged_taxpayers": 4},
+        {"total_sales_variance": Decimal("1234.50")},
+    ]
+    connection = MagicMock()
+    connection.__enter__.return_value = connection
+    connection.cursor.return_value.__enter__.return_value = cursor
+    monkeypatch.setattr(main, "get_connection", lambda: connection)
+    main.app.dependency_overrides[main.current_user] = lambda: {
+        "role": "executive",
+        "username": "executive-one",
+    }
+
+    try:
+        response = client.get("/summary")
+    finally:
+        main.app.dependency_overrides.pop(main.current_user, None)
+
+    assert response.status_code == 200
+    assert response.json()["total_taxpayers"] == 8
+    assert response.json()["anomaly_findings"] == 4
+    assert "taxpayer_id" not in response.json()
 
 
 def test_executive_login_issues_role_bound_cookie(monkeypatch):
