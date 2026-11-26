@@ -47,17 +47,24 @@ def verify_password(password: str, stored_hash: str) -> bool:
     return False
 
 
-def encode_session(username: str) -> str:
+def encode_session(username: str, role: str = "administrator") -> str:
   secret = os.environ.get("ADMIN_SESSION_SECRET", "").encode()
   if len(secret) < 32:
-    raise HTTPException(status_code=503, detail="Administrator sessions are not configured")
-  payload = json.dumps({"username": username, "exp": int(time.time()) + SESSION_MAX_AGE}).encode()
+    raise HTTPException(status_code=503, detail="User sessions are not configured")
+  payload = json.dumps(
+    {"username": username, "role": role, "exp": int(time.time()) + SESSION_MAX_AGE}
+  ).encode()
   encoded = base64.urlsafe_b64encode(payload).rstrip(b"=")
   signature = hmac.new(secret, encoded, hashlib.sha256).digest()
   return f"{encoded.decode()}.{base64.urlsafe_b64encode(signature).rstrip(b'=').decode()}"
 
 
 def decode_session(token: str) -> str | None:
+  identity = decode_session_identity(token)
+  return identity[0] if identity else None
+
+
+def decode_session_identity(token: str) -> tuple[str, str] | None:
   secret = os.environ.get("ADMIN_SESSION_SECRET", "").encode()
   if len(secret) < 32:
     return None
@@ -69,9 +76,15 @@ def decode_session(token: str) -> str | None:
       return None
     payload = base64.urlsafe_b64decode(payload_part + "=" * (-len(payload_part) % 4))
     session = json.loads(payload)
-    if session["exp"] <= time.time() or not isinstance(session["username"], str):
+    username = session["username"]
+    role = session.get("role", "administrator")
+    if (
+      session["exp"] <= time.time()
+      or not isinstance(username, str)
+      or role not in {"administrator", "executive"}
+    ):
       return None
-    return session["username"]
+    return username, role
   except (ValueError, KeyError, TypeError, json.JSONDecodeError):
     return None
 
@@ -88,21 +101,30 @@ def set_session_cookie(response: Response, username: str) -> None:
   )
 
 
-def current_admin(request: Request) -> dict[str, Any]:
+def current_user(request: Request) -> dict[str, Any]:
   token = request.cookies.get(SESSION_COOKIE, "")
-  username = decode_session(token)
-  if username is None:
-    raise HTTPException(status_code=401, detail="Administrator sign-in required")
+  identity = decode_session_identity(token)
+  if identity is None:
+    raise HTTPException(status_code=401, detail="Sign-in required")
+  username, role = identity
+  table = "administrator" if role == "administrator" else "executive"
+  id_column = "administrator_id" if role == "administrator" else "executive_id"
   with get_connection() as conn:
     with conn.cursor() as cur:
       cur.execute(
-        "SELECT administrator_id, username FROM core.administrator WHERE username = %s AND enabled",
+        f"SELECT {id_column}, username FROM core.{table} WHERE username = %s AND enabled",
         (username,),
       )
-      admin = cur.fetchone()
-  if admin is None:
-    raise HTTPException(status_code=401, detail="Administrator account is disabled or unavailable")
-  return admin
+      account = cur.fetchone()
+  if account is None:
+    raise HTTPException(status_code=401, detail="Account is disabled or unavailable")
+  return {"role": role, "username": account["username"], **account}
+
+
+def current_admin(user: dict[str, Any] = Depends(current_user)) -> dict[str, Any]:
+  if user["role"] != "administrator":
+    raise HTTPException(status_code=403, detail="Administrator access required")
+  return user
 
 
 def validate_admin_credentials(username: str, password: str) -> None:
@@ -115,7 +137,8 @@ def validate_admin_credentials(username: str, password: str) -> None:
 @app.get("/admin/session")
 def admin_session(request: Request) -> dict[str, Any]:
   token = request.cookies.get(SESSION_COOKIE, "")
-  username = decode_session(token) if token else None
+  identity = decode_session_identity(token) if token else None
+  username = identity[0] if identity and identity[1] == "administrator" else None
   if username:
     with get_connection() as conn:
       with conn.cursor() as cur:
@@ -131,6 +154,145 @@ def admin_session(request: Request) -> dict[str, Any]:
       cur.execute("SELECT EXISTS (SELECT 1 FROM core.administrator WHERE enabled) AS has_admin")
       has_admin = cur.fetchone()["has_admin"]
   return {"administrator": None, "setup_required": not has_admin}
+
+
+@app.get("/auth/session")
+def auth_session(request: Request) -> dict[str, Any]:
+  token = request.cookies.get(SESSION_COOKIE, "")
+  identity = decode_session_identity(token) if token else None
+  if identity:
+    username, role = identity
+    table = "administrator" if role == "administrator" else "executive"
+    with get_connection() as conn:
+      with conn.cursor() as cur:
+        cur.execute(
+          f"SELECT username FROM core.{table} WHERE username = %s AND enabled",
+          (username,),
+        )
+        account = cur.fetchone()
+    if account:
+      return {"user": {"username": username, "role": role}, "setup_required": False}
+  with get_connection() as conn:
+    with conn.cursor() as cur:
+      cur.execute("SELECT EXISTS (SELECT 1 FROM core.administrator) AS has_admin")
+      has_admin = cur.fetchone()["has_admin"]
+  return {"user": None, "setup_required": not has_admin}
+
+
+LOGIN_PAGE = """
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Sign in | KRA Tax Intelligence</title>
+    <style>
+      :root { color-scheme: light; font-family: Arial, sans-serif; color: #18314f; background: #edf3f9; }
+      * { box-sizing: border-box; }
+      body { min-height: 100vh; display: grid; place-items: center; margin: 0; padding: 24px; }
+      main { width: min(440px, 100%); padding: 34px; background: #fff; border: 1px solid #dfeaf5; border-radius: 16px; box-shadow: 0 16px 36px #0f4c811c; }
+      h1 { margin: 0; color: #0a3557; font-size: 27px; }
+      p { color: #58728a; line-height: 1.5; }
+      form { display: grid; gap: 14px; margin-top: 24px; }
+      label { display: grid; gap: 6px; color: #58728a; font-size: 13px; font-weight: 700; }
+      input { width: 100%; padding: 11px 12px; border: 1px solid #bfd4ea; border-radius: 7px; font-size: 15px; }
+      button { padding: 12px 16px; border: 0; border-radius: 7px; background: #0f4c81; color: white; font-size: 15px; font-weight: 700; cursor: pointer; }
+      button:hover { background: #0a3557; }
+      [role="alert"] { color: #b91c1c; font-size: 14px; }
+      [hidden] { display: none !important; }
+    </style>
+  </head>
+  <body>
+    <main>
+      <h1>KRA Tax Intelligence</h1>
+      <p id="intro">Sign in with your administrator or executive account to access the internal dashboard.</p>
+      <div id="service-error" role="alert" hidden></div>
+      <form id="login-form" hidden>
+        <label>Username<input name="username" autocomplete="username" maxlength="80" required></label>
+        <label>Password<input name="password" type="password" autocomplete="current-password" required></label>
+        <div id="login-error" role="alert" hidden></div>
+        <button type="submit">Sign in</button>
+      </form>
+      <form id="setup-form" hidden>
+        <label>One-time setup token<input name="setup_token" type="password" autocomplete="off" required></label>
+        <label>Administrator username<input name="username" autocomplete="username" maxlength="80" required></label>
+        <label>Administrator password<input name="password" type="password" autocomplete="new-password" minlength="12" maxlength="1024" required></label>
+        <div id="setup-error" role="alert" hidden></div>
+        <button type="submit">Set up first administrator</button>
+      </form>
+    </main>
+    <script>
+      const loginForm = document.getElementById('login-form');
+      const setupForm = document.getElementById('setup-form');
+      fetch('/auth/session').then(async (response) => {
+        const session = await response.json();
+        if (session.user) { window.location.replace('/'); return; }
+        if (session.setup_required) {
+          document.getElementById('intro').textContent = 'Create the first administrator account to secure and manage this dashboard.';
+          setupForm.hidden = false;
+        } else {
+          loginForm.hidden = false;
+        }
+      }).catch(() => {
+        const error = document.getElementById('service-error');
+        error.textContent = 'Could not reach the service. Check your connection and try again.';
+        error.hidden = false;
+      });
+      loginForm.addEventListener('submit', async (event) => {
+        event.preventDefault();
+        const error = document.getElementById('login-error');
+        error.hidden = true;
+        try {
+          const response = await fetch('/auth/login', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(Object.fromEntries(new FormData(loginForm)))
+          });
+          if (!response.ok) {
+            error.textContent = response.status === 401 ? 'Invalid username or password.' : 'Sign-in failed. Try again.';
+            error.hidden = false;
+            return;
+          }
+          window.location.replace('/');
+        } catch {
+          error.textContent = 'Could not reach the service. Check your connection and try again.';
+          error.hidden = false;
+        }
+      });
+      setupForm.addEventListener('submit', async (event) => {
+        event.preventDefault();
+        const error = document.getElementById('setup-error');
+        error.hidden = true;
+        try {
+          const response = await fetch('/admin/setup', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(Object.fromEntries(new FormData(setupForm)))
+          });
+          const result = await response.json();
+          if (!response.ok) {
+            error.textContent = result.detail || 'Administrator setup failed.';
+            error.hidden = false;
+            return;
+          }
+          setupForm.reset();
+          setupForm.hidden = true;
+          loginForm.hidden = false;
+          document.getElementById('intro').textContent = 'Administrator created. Sign in to continue.';
+        } catch {
+          error.textContent = 'Could not reach the service or read its response. Try again.';
+          error.hidden = false;
+        }
+      });
+    </script>
+  </body>
+</html>
+"""
+
+
+@app.get("/login", response_class=HTMLResponse)
+def login_page() -> str:
+  return LOGIN_PAGE
 
 
 @app.post("/admin/setup", status_code=201)
@@ -183,6 +345,49 @@ def admin_login(payload: dict[str, str] = Body(...), response: Response = None) 
   return {"username": username}
 
 
+@app.post("/auth/login")
+def user_login(payload: dict[str, str] = Body(...), response: Response = None) -> dict[str, str]:
+  username = payload.get("username", "").strip()
+  password = payload.get("password", "")
+  with get_connection() as conn:
+    with conn.cursor() as cur:
+      cur.execute(
+        """SELECT password_hash, 'administrator' AS role
+           FROM core.administrator WHERE username = %s AND enabled
+           UNION ALL
+           SELECT password_hash, 'executive' AS role
+           FROM core.executive WHERE username = %s AND enabled""",
+        (username, username),
+      )
+      account = cur.fetchone()
+  if account is None or not verify_password(password, account["password_hash"]):
+    raise HTTPException(status_code=401, detail="Invalid username or password")
+  if response is None:
+    raise HTTPException(status_code=500, detail="Could not create user session")
+  response.set_cookie(
+    SESSION_COOKIE,
+    encode_session(username, account["role"]),
+    max_age=SESSION_MAX_AGE,
+    httponly=True,
+    secure=os.environ.get("ADMIN_COOKIE_SECURE", "false").lower() == "true",
+    samesite="strict",
+    path="/",
+  )
+  return {"username": username, "role": account["role"]}
+
+
+@app.post("/auth/logout")
+def user_logout(response: Response) -> dict[str, str]:
+  response.delete_cookie(
+    SESSION_COOKIE,
+    path="/",
+    secure=os.environ.get("ADMIN_COOKIE_SECURE", "false").lower() == "true",
+    httponly=True,
+    samesite="strict",
+  )
+  return {"message": "Signed out"}
+
+
 @app.post("/admin/logout")
 def admin_logout(response: Response) -> dict[str, str]:
   response.delete_cookie(
@@ -205,6 +410,17 @@ def create_admin(
   validate_admin_credentials(username, password)
   with get_connection() as conn:
     with conn.cursor() as cur:
+      cur.execute("LOCK TABLE core.administrator IN EXCLUSIVE MODE")
+      cur.execute(
+        """SELECT EXISTS (
+             SELECT 1 FROM core.administrator WHERE username = %s
+             UNION ALL
+             SELECT 1 FROM core.executive WHERE username = %s
+           ) AS username_taken""",
+        (username, username),
+      )
+      if cur.fetchone()["username_taken"]:
+        raise HTTPException(status_code=409, detail="That username is already in use")
       cur.execute(
         "INSERT INTO core.administrator (username, password_hash) VALUES (%s, %s) RETURNING administrator_id",
         (username, hash_password(password)),
@@ -217,6 +433,41 @@ def create_admin(
         (admin["administrator_id"], username, json.dumps({"username": username})),
       )
   return {"username": username, "administrator_id": str(created["administrator_id"])}
+
+
+@app.post("/admin/executives", status_code=201)
+def create_executive(
+  payload: dict[str, str] = Body(...),
+  admin: dict[str, Any] = Depends(current_admin),
+) -> dict[str, str]:
+  username = payload.get("username", "").strip()
+  password = payload.get("password", "")
+  validate_admin_credentials(username, password)
+  with get_connection() as conn:
+    with conn.cursor() as cur:
+      cur.execute("LOCK TABLE core.administrator IN EXCLUSIVE MODE")
+      cur.execute(
+        """SELECT EXISTS (
+             SELECT 1 FROM core.administrator WHERE username = %s
+             UNION ALL
+             SELECT 1 FROM core.executive WHERE username = %s
+           ) AS username_taken""",
+        (username, username),
+      )
+      if cur.fetchone()["username_taken"]:
+        raise HTTPException(status_code=409, detail="That username is already in use")
+      cur.execute(
+        "INSERT INTO core.executive (username, password_hash) VALUES (%s, %s) RETURNING executive_id",
+        (username, hash_password(password)),
+      )
+      created = cur.fetchone()
+      cur.execute(
+        """INSERT INTO audit.admin_change_log
+           (administrator_id, action, entity_type, entity_id, new_values)
+           VALUES (%s, 'executive.created', 'executive', %s, %s::jsonb)""",
+        (admin["administrator_id"], username, json.dumps({"username": username})),
+      )
+  return {"username": username, "executive_id": str(created["executive_id"])}
 
 
 @app.get("/admin/audit-log")
@@ -238,7 +489,16 @@ def get_admin_audit_log(
 
 
 @app.get("/", response_class=HTMLResponse)
-def dashboard_page() -> str:
+def dashboard_page(request: Request) -> str:
+    identity = decode_session_identity(request.cookies.get(SESSION_COOKIE, ""))
+    if identity is None:
+        return LOGIN_PAGE
+    try:
+        current_user(request)
+    except HTTPException as error:
+        if error.status_code != 401:
+            raise
+        return LOGIN_PAGE
     return """
     <html>
       <head>
@@ -265,10 +525,6 @@ def dashboard_page() -> str:
           .admin-bar { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; padding: 12px 0; margin: -12px 0 16px; border-bottom: 1px solid #d7e3ed; }
           .admin-state { color: var(--kra-muted); font-size: 13px; }
           .admin-actions { display: flex; gap: 8px; flex-wrap: wrap; }
-          .admin-login { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
-          .admin-setup { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; width: 100%; }
-          .admin-input { border: 1px solid #bfd4ea; border-radius: 6px; padding: 8px 10px; font-size: 13px; }
-          .admin-form-error { flex-basis: 100%; color: #b91c1c; font-size: 13px; }
           .audit-panel { margin: 0 0 20px; background: white; border: 1px solid #dfeaf5; border-radius: 8px; padding: 16px; }
           .audit-panel[hidden] { display: none; }
           #invoice-edit-dialog { width: min(560px, calc(100% - 32px)); border: 1px solid #bfd4ea; border-radius: 8px; padding: 20px; color: var(--kra-text); }
@@ -284,6 +540,13 @@ def dashboard_page() -> str:
           #case-review-form label { display: grid; gap: 5px; font-size: 12px; font-weight: 700; color: var(--kra-muted); }
           #case-review-form textarea { width: 100%; box-sizing: border-box; border: 1px solid #bfd4ea; border-radius: 6px; padding: 8px 10px; font: inherit; }
           .case-review-error { color: #b91c1c; font-size: 13px; }
+          #account-create-dialog { width: min(440px, calc(100% - 32px)); border: 1px solid #bfd4ea; border-radius: 8px; padding: 20px; color: var(--kra-text); }
+          #account-create-dialog::backdrop { background: rgba(10, 35, 55, 0.55); }
+          #account-create-form { display: grid; gap: 12px; }
+          #account-create-form h2 { margin: 0; color: var(--kra-blue-dark); }
+          #account-create-form label { display: grid; gap: 5px; font-size: 12px; font-weight: 700; color: var(--kra-muted); }
+          #account-create-form input { width: 100%; box-sizing: border-box; border: 1px solid #bfd4ea; border-radius: 6px; padding: 8px 10px; font-size: 14px; color: var(--kra-text); }
+          #account-create-error { color: #b91c1c; font-size: 13px; }
           .invoice-table { min-width: 980px; }
           h1 { margin: 0; font-size: 40px; letter-spacing: -0.04em; }
           .subtitle { margin-top: 10px; color: #e9f4ff; font-size: 15px; }
@@ -416,6 +679,19 @@ def dashboard_page() -> str:
               <div class="admin-actions">
                 <button class="review-btn" type="button" id="cancel-case-review">Cancel</button>
                 <button class="action-btn" type="submit" id="save-case-review">Save review</button>
+              </div>
+            </form>
+          </dialog>
+
+          <dialog id="account-create-dialog">
+            <form id="account-create-form">
+              <h2 id="account-create-title">Create account</h2>
+              <label>Username<input name="username" autocomplete="off" maxlength="80" required></label>
+              <label>Initial password<input name="password" type="password" autocomplete="new-password" minlength="12" maxlength="1024" required></label>
+              <div id="account-create-error" role="alert" hidden></div>
+              <div class="admin-actions">
+                <button class="review-btn" type="button" id="cancel-account-create">Cancel</button>
+                <button class="action-btn" type="submit" id="save-account-create">Create account</button>
               </div>
             </form>
           </dialog>
@@ -564,86 +840,77 @@ def dashboard_page() -> str:
           }
 
           async function refreshAdminSession() {
-            const response = await fetch('/admin/session');
+            const response = await fetch('/auth/session');
             const session = await response.json();
-            signedInAdmin = session.administrator;
+            signedInAdmin = session.user?.role === 'administrator';
             const state = document.getElementById('admin-state');
             const actions = document.getElementById('admin-actions');
-            if (signedInAdmin) {
-              state.textContent = `Signed in as ${signedInAdmin.username}`;
-              actions.innerHTML = '<button class="review-btn" id="show-audit-log" type="button">Change history</button><button class="review-btn" id="add-admin" type="button">Add administrator</button><button class="review-btn" id="admin-logout" type="button">Sign out</button>';
-              document.getElementById('show-audit-log').addEventListener('click', loadAuditLog);
-              document.getElementById('add-admin').addEventListener('click', addAdministrator);
+            if (session.user) {
+              const roleName = signedInAdmin ? 'Administrator' : 'Executive (read-only)';
+              state.textContent = `Signed in as ${session.user.username} · ${roleName}`;
+              actions.innerHTML = signedInAdmin
+                ? '<button class="review-btn" id="show-audit-log" type="button">Change history</button><button class="review-btn" id="add-admin" type="button">Add administrator</button><button class="review-btn" id="add-executive" type="button">Add executive</button><button class="review-btn" id="admin-logout" type="button">Sign out</button>'
+                : '<button class="review-btn" id="admin-logout" type="button">Sign out</button>';
+              if (signedInAdmin) {
+                document.getElementById('show-audit-log').addEventListener('click', loadAuditLog);
+                document.getElementById('add-admin').addEventListener('click', () => openAccountCreateDialog('administrator'));
+                document.getElementById('add-executive').addEventListener('click', () => openAccountCreateDialog('executive'));
+              }
               document.getElementById('admin-logout').addEventListener('click', signOutAdmin);
-            } else {
-              state.textContent = session.setup_required ? 'No administrator exists yet. Complete first-admin setup.' : 'Administrator sign-in required to change case reviews.';
-              actions.innerHTML = session.setup_required
-                ? '<form class="admin-setup" id="admin-setup-form"><input class="admin-input" name="setup_token" type="password" aria-label="One-time administrator setup token" autocomplete="off" placeholder="Setup token" required><input class="admin-input" name="username" aria-label="Administrator username" autocomplete="username" maxlength="80" placeholder="Administrator username" required><input class="admin-input" name="password" type="password" aria-label="Administrator password" autocomplete="new-password" minlength="12" maxlength="1024" placeholder="Password (at least 12 characters)" required><button class="action-btn" type="submit">Create first administrator</button><div class="admin-form-error" id="admin-setup-error" role="alert" hidden></div></form>'
-                : '<form class="admin-login" id="admin-login"><input class="admin-input" name="username" autocomplete="username" placeholder="Username" required><input class="admin-input" name="password" type="password" autocomplete="current-password" placeholder="Password" required><button class="action-btn" type="submit">Sign in</button></form>';
-              if (session.setup_required) document.getElementById('admin-setup-form').addEventListener('submit', setupFirstAdmin);
-              else document.getElementById('admin-login').addEventListener('submit', loginAdmin);
             }
           }
 
-          async function loginAdmin(event) {
-            event.preventDefault();
-            const values = Object.fromEntries(new FormData(event.currentTarget));
-            const response = await fetch('/admin/login', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(values) });
-            if (!response.ok) { window.alert('Sign-in failed. Check your username and password.'); return; }
-            await refreshAdminSession();
-            await Promise.all([loadRiskResults(), loadInvoices()]);
+          function openAccountCreateDialog(role) {
+            const form = document.getElementById('account-create-form');
+            form.dataset.role = role;
+            form.reset();
+            const accountType = role === 'executive' ? 'executive' : 'administrator';
+            document.getElementById('account-create-title').textContent = `Add ${accountType}`;
+            document.getElementById('save-account-create').textContent = `Create ${accountType}`;
+            document.getElementById('account-create-error').hidden = true;
+            document.getElementById('account-create-dialog').showModal();
+            form.elements.namedItem('username').focus();
           }
 
-          async function setupFirstAdmin(event) {
+          document.getElementById('cancel-account-create').addEventListener('click', () => {
+            document.getElementById('account-create-dialog').close();
+          });
+
+          document.getElementById('account-create-form').addEventListener('submit', async (event) => {
             event.preventDefault();
             const form = event.currentTarget;
-            const error = document.getElementById('admin-setup-error');
-            const values = Object.fromEntries(new FormData(form));
-            let response;
+            const error = document.getElementById('account-create-error');
+            const accountType = form.dataset.role === 'executive' ? 'executive' : 'administrator';
+            error.hidden = true;
+            const saveButton = document.getElementById('save-account-create');
+            saveButton.disabled = true;
             try {
-              response = await fetch('/admin/setup', {
+              const response = await fetch(`/admin/${accountType === 'executive' ? 'executives' : 'administrators'}`, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify(values)
+                body: JSON.stringify(Object.fromEntries(new FormData(form)))
               });
+              const result = await response.json();
+              if (!response.ok) {
+                error.textContent = result.detail || `${accountType} account could not be created.`;
+                error.hidden = false;
+                return;
+              }
+              document.getElementById('account-create-dialog').close();
+              form.reset();
+              window.alert(`${accountType[0].toUpperCase()}${accountType.slice(1)} account created. Share the initial password securely.`);
             } catch {
               error.textContent = 'Could not reach the service. Check your connection and try again.';
               error.hidden = false;
-              return;
+            } finally {
+              saveButton.disabled = false;
             }
-            let result;
-            try {
-              result = await response.json();
-            } catch {
-              error.textContent = `The service returned an unexpected response (${response.status}).`;
-              error.hidden = false;
-              return;
-            }
-            if (!response.ok) {
-              error.textContent = result.detail || `Administrator setup failed (${response.status}).`;
-              error.hidden = false;
-              return;
-            }
-            form.reset();
-            await refreshAdminSession();
-            document.getElementById('admin-state').textContent = 'Administrator created. Sign in with the new account.';
-          }
-
-          async function addAdministrator() {
-            const username = window.prompt('New administrator username');
-            if (username === null) return;
-            const password = window.prompt('Temporary password (at least 12 characters)');
-            if (password === null) return;
-            const response = await fetch('/admin/administrators', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username, password }) });
-            if (!response.ok) { window.alert('Administrator could not be added.'); return; }
-            window.alert('Administrator account created. Share the temporary password securely.');
-          }
+          });
 
           async function signOutAdmin() {
-            await fetch('/admin/logout', { method: 'POST' });
+            await fetch('/auth/logout', { method: 'POST' });
             document.getElementById('audit-panel').hidden = true;
-            await refreshAdminSession();
-            await Promise.all([loadRiskResults(), loadInvoices()]);
+            window.location.replace('/login');
           }
 
           async function loadAuditLog() {
@@ -1212,7 +1479,7 @@ def dashboard_page() -> str:
 
 
 @app.get("/summary")
-def get_summary() -> dict[str, Any]:
+def get_summary(user: dict[str, Any] = Depends(current_user)) -> dict[str, Any]:
     with get_connection() as conn:
         with conn.cursor() as cur:
             cur.execute("SELECT COUNT(*) AS total_findings FROM audit.reconciliation_findings")
@@ -1261,7 +1528,7 @@ def health() -> dict[str, Any]:
 
 
 @app.get("/findings")
-def get_findings() -> list[dict[str, Any]]:
+def get_findings(user: dict[str, Any] = Depends(current_user)) -> list[dict[str, Any]]:
     query = "SELECT * FROM audit.reconciliation_findings ORDER BY taxpayer_id, event_date"
     with get_connection() as conn:
         with conn.cursor() as cur:
@@ -1270,7 +1537,7 @@ def get_findings() -> list[dict[str, Any]]:
 
 
 @app.get("/taxpayers/search")
-def search_taxpayers(q: str = "") -> list[dict[str, Any]]:
+def search_taxpayers(q: str = "", user: dict[str, Any] = Depends(current_user)) -> list[dict[str, Any]]:
     query = """
         SELECT
             t.taxpayer_id,
@@ -1309,7 +1576,7 @@ def search_taxpayers(q: str = "") -> list[dict[str, Any]]:
 
 
 @app.get("/duplicate-invoices")
-def get_duplicate_invoices() -> list[dict[str, Any]]:
+def get_duplicate_invoices(user: dict[str, Any] = Depends(current_user)) -> list[dict[str, Any]]:
     query = "SELECT * FROM audit.duplicate_invoice_numbers ORDER BY invoice_number"
     with get_connection() as conn:
         with conn.cursor() as cur:
@@ -1318,7 +1585,7 @@ def get_duplicate_invoices() -> list[dict[str, Any]]:
 
 
 @app.get("/timing-gaps")
-def get_timing_gaps() -> list[dict[str, Any]]:
+def get_timing_gaps(user: dict[str, Any] = Depends(current_user)) -> list[dict[str, Any]]:
     query = "SELECT * FROM audit.invoice_timing_gaps ORDER BY buyer_taxpayer_id, invoice_date"
     with get_connection() as conn:
         with conn.cursor() as cur:
@@ -1326,7 +1593,7 @@ def get_timing_gaps() -> list[dict[str, Any]]:
             return cur.fetchall()
 
 @app.get("/sales-mismatches")
-def get_sales_mismatches() -> list[dict[str, Any]]:
+def get_sales_mismatches(user: dict[str, Any] = Depends(current_user)) -> list[dict[str, Any]]:
     query = "SELECT * FROM audit.sales_mismatches ORDER BY taxpayer_id, tax_period"
     with get_connection() as conn:
         with conn.cursor() as cur:
@@ -1335,7 +1602,7 @@ def get_sales_mismatches() -> list[dict[str, Any]]:
 
 
 @app.get("/risk-results")
-def get_risk_results() -> list[dict[str, Any]]:
+def get_risk_results(user: dict[str, Any] = Depends(current_user)) -> list[dict[str, Any]]:
     query = "SELECT * FROM audit.risk_results ORDER BY risk_score DESC, taxpayer_id"
     with get_connection() as conn:
         with conn.cursor() as cur:
@@ -1344,7 +1611,7 @@ def get_risk_results() -> list[dict[str, Any]]:
 
 
 @app.get("/invoices")
-def get_invoices() -> list[dict[str, Any]]:
+def get_invoices(user: dict[str, Any] = Depends(current_user)) -> list[dict[str, Any]]:
     query = """SELECT invoice_id, invoice_number, seller_taxpayer_id, buyer_taxpayer_id,
                       invoice_date, taxable_amount, output_vat, item_description
                FROM source.etims_invoice ORDER BY invoice_date DESC, invoice_id DESC LIMIT 500"""

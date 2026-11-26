@@ -7,7 +7,9 @@ import psycopg
 import pytest
 from fastapi.testclient import TestClient
 
-from app.main import app
+from app import main
+
+app = main.app
 
 
 DATABASE_URL = os.environ.get(
@@ -481,23 +483,43 @@ def test_dashboard_read_routes_return_seed_contract(connection):
     client = TestClient(app)
     assert client.get("/health").json() == {"status": "ok", "database": {"ok": 1}}
 
-    summary = client.get("/summary")
-    assert summary.status_code == 200
-    assert summary.json()["total_taxpayers"] == 3
-    assert summary.json()["total_findings"] == 4
+    app.dependency_overrides[main.current_user] = lambda: {
+        "role": "administrator",
+        "username": "test-admin",
+        "administrator_id": 1,
+    }
+    try:
+        summary = client.get("/summary")
+        assert summary.status_code == 200
+        assert summary.json()["total_taxpayers"] == 3
+        assert summary.json()["total_findings"] == 4
 
-    for route in (
-        "/findings",
-        "/duplicate-invoices",
-        "/timing-gaps",
-        "/sales-mismatches",
-        "/risk-results",
-        "/invoices",
-        "/taxpayers/search?q=Northstar",
-    ):
-        response = client.get(route)
-        assert response.status_code == 200, route
-        assert isinstance(response.json(), list), route
+        for route in (
+            "/findings",
+            "/duplicate-invoices",
+            "/timing-gaps",
+            "/sales-mismatches",
+            "/risk-results",
+            "/invoices",
+            "/taxpayers/search?q=Northstar",
+        ):
+            response = client.get(route)
+            assert response.status_code == 200, route
+            assert isinstance(response.json(), list), route
 
-    search = client.get("/taxpayers/search", params={"q": "Northstar"})
-    assert [taxpayer["kra_pin"] for taxpayer in search.json()] == ["P000200002B"]
+        search = client.get("/taxpayers/search", params={"q": "Northstar"})
+        assert [taxpayer["kra_pin"] for taxpayer in search.json()] == ["P000200002B"]
+    finally:
+        app.dependency_overrides.pop(main.current_user, None)
+
+
+def test_executive_account_migration_is_repeatable(connection):
+    migration = (Path(__file__).resolve().parents[1] / "db" / "006_executive_accounts.sql").read_text(
+        encoding="utf-8"
+    )
+
+    with connection.cursor() as cur:
+        cur.execute(migration)
+        cur.execute(migration)
+        cur.execute("SELECT to_regclass('core.executive')")
+        assert cur.fetchone()[0] == "core.executive"

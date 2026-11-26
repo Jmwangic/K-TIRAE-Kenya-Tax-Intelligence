@@ -42,6 +42,9 @@ if ($LASTEXITCODE -ne 0) { throw 'Failed to apply 004_brief_compliance.sql' }
 & $psql -U $User -h localhost -d $DbName -f (Join-Path $root 'db\005_admin_audit.sql')
 if ($LASTEXITCODE -ne 0) { throw 'Failed to apply 005_admin_audit.sql' }
 
+& $psql -U $User -h localhost -d $DbName -f (Join-Path $root 'db\006_executive_accounts.sql')
+if ($LASTEXITCODE -ne 0) { throw 'Failed to apply 006_executive_accounts.sql' }
+
 Write-Host "Database $DbName is ready."
 Write-Host "Sample queries:"
 Write-Host "  SELECT * FROM audit.reconciliation_findings;"

@@ -52,6 +52,7 @@ def test_login_issues_signed_http_only_cookie(monkeypatch):
     assert response.json() == {"username": "reviewer-one"}
     assert response.cookies.get(main.SESSION_COOKIE)
     assert "httponly" in response.headers["set-cookie"].lower()
+    client.cookies.clear()
 
 
 def test_mutating_and_audit_routes_require_admin_session():
@@ -65,24 +66,104 @@ def test_mutating_and_audit_routes_require_admin_session():
     assert history.status_code == 401
 
 
-def test_dashboard_renders_inline_first_admin_setup_form():
+def test_dashboard_requires_sign_in_and_renders_dedicated_login_page():
     response = client.get("/")
 
     assert response.status_code == 200
-    assert 'id="admin-setup-form"' in response.text
-    assert 'name="setup_token"' in response.text
-    assert 'name="username"' in response.text
-    assert 'name="password"' in response.text
-    assert "window.prompt('Enter the one-time administrator setup token')" not in response.text
+    assert "Sign in with your administrator or executive account" in response.text
+    assert 'id="login-form"' in response.text
+    assert 'id="admin-login"' not in response.text
+    assert 'id="setup-form"' in response.text
 
 
-def test_dashboard_renders_case_review_dialog_without_prompt():
-    response = client.get("/")
+def test_authenticated_dashboard_renders_case_review_dialog_without_prompt(monkeypatch):
+    monkeypatch.setenv("ADMIN_SESSION_SECRET", "session-secret-value-with-more-than-32-characters")
+    cursor = MagicMock()
+    cursor.fetchone.return_value = {"administrator_id": 7, "username": "reviewer-one"}
+    connection = MagicMock()
+    connection.__enter__.return_value = connection
+    connection.cursor.return_value.__enter__.return_value = cursor
+    monkeypatch.setattr(main, "get_connection", lambda: connection)
+    client.cookies.set(main.SESSION_COOKIE, main.encode_session("reviewer-one"))
+
+    try:
+        response = client.get("/")
+    finally:
+        client.cookies.clear()
 
     assert response.status_code == 200
     assert 'id="case-review-form"' in response.text
     assert 'name="reviewer_comments"' in response.text
+    assert 'id="account-create-form"' in response.text
+    assert "openAccountCreateDialog('executive')" in response.text
+    assert 'window.prompt(' not in response.text
     assert "window.prompt('Reviewer comments'" not in response.text
+
+
+@pytest.mark.parametrize(
+    "route",
+    [
+        "/summary",
+        "/findings",
+        "/taxpayers/search",
+        "/duplicate-invoices",
+        "/timing-gaps",
+        "/sales-mismatches",
+        "/risk-results",
+        "/invoices",
+    ],
+)
+def test_dashboard_data_routes_require_sign_in(route):
+    response = client.get(route)
+
+    assert response.status_code == 401
+
+
+def test_executive_cannot_use_administrator_routes():
+    main.app.dependency_overrides[main.current_user] = lambda: {
+        "role": "executive",
+        "username": "executive-one",
+    }
+
+    try:
+        create_admin = client.post(
+            "/admin/administrators",
+            json={"username": "another-admin", "password": "correct horse battery staple"},
+        )
+        history = client.get("/admin/audit-log")
+        update = client.patch("/invoices/42", json={"taxable_amount": 150.00})
+    finally:
+        main.app.dependency_overrides.pop(main.current_user, None)
+
+    assert create_admin.status_code == 403
+    assert history.status_code == 403
+    assert update.status_code == 403
+
+
+def test_executive_login_issues_role_bound_cookie(monkeypatch):
+    monkeypatch.setenv("ADMIN_SESSION_SECRET", "session-secret-value-with-more-than-32-characters")
+    cursor = MagicMock()
+    cursor.fetchone.return_value = {
+        "password_hash": main.hash_password("correct horse battery staple"),
+        "role": "executive",
+    }
+    connection = MagicMock()
+    connection.__enter__.return_value = connection
+    connection.cursor.return_value.__enter__.return_value = cursor
+    monkeypatch.setattr(main, "get_connection", lambda: connection)
+    local_client = TestClient(main.app)
+
+    response = local_client.post(
+        "/auth/login",
+        json={"username": "executive-one", "password": "correct horse battery staple"},
+    )
+
+    assert response.status_code == 200
+    assert response.json() == {"username": "executive-one", "role": "executive"}
+    assert main.decode_session_identity(response.cookies[main.SESSION_COOKIE]) == (
+        "executive-one",
+        "executive",
+    )
 
 
 def test_invoice_update_requires_admin_session():
